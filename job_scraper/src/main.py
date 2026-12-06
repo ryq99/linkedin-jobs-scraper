@@ -96,7 +96,11 @@ def scrape_details(page, conn, cards: dict[str, dict], new_ids: list[str], run_d
     todo = new_ids[: config.MAX_DETAIL_VISITS]
     ok = failed = 0
     for i, job_id in enumerate(todo, 1):
-        deadline.check(f"details {i}/{len(todo)}")
+        # Out of budget is a normal partial day, not a failure: stop cleanly so the
+        # run still counts as ok and the skip guard doesn't re-scrape at every slot.
+        if deadline.remaining() < config.DETAIL_BUDGET_RESERVE:
+            log.warning("Time budget reached — stopping details at %d/%d", i - 1, len(todo))
+            break
         done = False
         for attempt in (1, 2):
             try:
