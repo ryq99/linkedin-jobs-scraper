@@ -33,9 +33,14 @@ _CREATE_JOBS = f"""CREATE TABLE IF NOT EXISTS jobs (
 _CREATE_RUNS = """CREATE TABLE IF NOT EXISTS runs (
     run_id INTEGER PRIMARY KEY AUTOINCREMENT,
     started_at TEXT NOT NULL, finished_at TEXT, queries TEXT,
-    jobs_seen INTEGER, jobs_new INTEGER, status TEXT
+    jobs_seen INTEGER, jobs_new INTEGER, status TEXT,
+    details_ok INTEGER, details_failed INTEGER, details_skipped INTEGER,
+    s3_rows INTEGER, hf_rows INTEGER
 )
 """
+# Yield columns added after the table shipped; connect() adds them to older DBs.
+# NULL s3_rows/hf_rows = export not attempted (or crashed before recording).
+_RUN_YIELD_COLS = ["details_ok", "details_failed", "details_skipped", "s3_rows", "hf_rows"]
 
 # Tracks which calendar dates' S3 date-file has been uploaded — the outbox that
 # lets a successful run self-heal any date a failed run left un-exported.
@@ -59,6 +64,10 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute(_CREATE_JOBS)
     conn.execute(_CREATE_RUNS)
+    run_cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+    for col in _RUN_YIELD_COLS:
+        if col not in run_cols:
+            conn.execute(f"ALTER TABLE runs ADD COLUMN {col} INTEGER")
     conn.execute(_CREATE_S3_EXPORTS)
     conn.commit()
     return conn
@@ -79,11 +88,21 @@ def touch_last_seen(conn: sqlite3.Connection, job_ids: list[str], scrape_dt: str
     )
     conn.commit()
 
-def record_run(conn, started_at, finished_at, queries, jobs_seen, jobs_new, status) -> None:
-    conn.execute(
-        "INSERT INTO runs (started_at, finished_at, queries, jobs_seen, jobs_new, status) VALUES (?, ?, ?, ?, ?, ?)",
-        (started_at, finished_at, queries, jobs_seen, jobs_new, status),
+def record_run(conn, started_at, finished_at, queries, jobs_seen, jobs_new, status,
+               details_ok=0, details_failed=0, details_skipped=0) -> int:
+    """Inserts the run row (scrape yield included) and returns its run_id."""
+    cur = conn.execute(
+        "INSERT INTO runs (started_at, finished_at, queries, jobs_seen, jobs_new, status,"
+        " details_ok, details_failed, details_skipped) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (started_at, finished_at, queries, jobs_seen, jobs_new, status,
+         details_ok, details_failed, details_skipped),
     )
+    conn.commit()
+    return cur.lastrowid
+
+def record_export(conn, run_id: int, s3_rows: int, hf_rows: int) -> None:
+    """Attaches export yield to a run (written after export, which follows record_run)."""
+    conn.execute("UPDATE runs SET s3_rows = ?, hf_rows = ? WHERE run_id = ?", (s3_rows, hf_rows, run_id))
     conn.commit()
 
 def rows_first_seen(conn: sqlite3.Connection, date_prefix: str) -> pd.DataFrame:
@@ -119,7 +138,8 @@ def stats(conn: sqlite3.Connection) -> dict:
         "jobs": conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],
         "runs": conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0],
         "last_run": conn.execute(
-            "SELECT started_at, status, jobs_seen, jobs_new FROM runs ORDER BY run_id DESC LIMIT 1"
+            "SELECT started_at, status, jobs_seen, jobs_new, details_ok, s3_rows, hf_rows"
+            " FROM runs ORDER BY run_id DESC LIMIT 1"
         ).fetchone(),
     }
 
