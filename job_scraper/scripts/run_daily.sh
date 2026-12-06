@@ -80,7 +80,7 @@ caffeinate -is -w $$ &
 # save a run whose teardown wedges (Nov 2026: python spun in tracing.stop() for
 # 8 days), and launchd silently skips every scheduled slot while the job is
 # still alive. Default = run budget + 30 min for teardown and export.
-HARD_TIMEOUT="${RUN_HARD_TIMEOUT:-$(( ${MAX_RUN_SECONDS:-3600} + 1800 ))}"
+HARD_TIMEOUT="${RUN_HARD_TIMEOUT:-$(( ${MAX_RUN_SECONDS:-7200} + 1800 ))}"
 
 kill_tree() {  # SIGKILL a pid and all its descendants (python -> node -> chromium)
     local child
@@ -101,7 +101,8 @@ WATCHER_PID=$!
 # `|| EXIT_CODE=$?` keeps set -e from aborting before the footer logs on failure.
 EXIT_CODE=0
 wait "$PY_PID" || EXIT_CODE=$?
-kill_tree "$WATCHER_PID"  # also reaps its pending sleep
+# Also reaps its pending sleep; the wait swallows bash's "Killed: 9" job notice.
+{ kill_tree "$WATCHER_PID"; wait "$WATCHER_PID"; } 2>/dev/null || true
 
 echo "===== Scraper finished at $(date -u '+%Y-%m-%d %H:%M:%S UTC') (exit $EXIT_CODE) ====="
 

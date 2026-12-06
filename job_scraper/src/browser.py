@@ -68,9 +68,11 @@ def start_trace(context: BrowserContext) -> None:
 def save_trace(context: BrowserContext, name: str):
     config.TRACE_DIR.mkdir(parents=True, exist_ok=True)
     path = config.TRACE_DIR / f"{name}.zip"
-    context.tracing.stop(path=str(path))
-    for old in sorted(config.TRACE_DIR.glob("*.zip"), key=lambda p: p.stat().st_mtime)[: -config.KEEP_TRACES]:
+    # Prune before writing so the new trace has room (a full disk once failed the save).
+    traces = sorted(config.TRACE_DIR.glob("*.zip"), key=lambda p: p.stat().st_mtime)
+    for old in traces[: max(0, len(traces) - (config.KEEP_TRACES - 1))]:
         old.unlink()
+    context.tracing.stop(path=str(path))
     return path
 
 def discard_trace(context: BrowserContext) -> None:
