@@ -45,10 +45,28 @@ def test_rows_first_seen_filters_by_day(tmp_path):
 
 def test_run_log_and_stats(tmp_path):
     conn = store.connect(tmp_path / "t.db")
-    store.record_run(conn, "s", "f", "q", 10, 3, "ok")
+    run_id = store.record_run(conn, "s", "f", "q", 10, 3, "ok", 2, 1, 0)
+    store.record_export(conn, run_id, 7, 2)
     s = store.stats(conn)
     assert s["runs"] == 1
-    assert s["last_run"] == ("s", "ok", 10, 3)
+    assert s["last_run"] == ("s", "ok", 10, 3, 2, 7, 2)
+
+
+def test_connect_adds_yield_columns_to_legacy_runs_table(tmp_path):
+    # The production DB predates the yield columns; connect must add them in place.
+    import sqlite3
+    db = tmp_path / "legacy.db"
+    legacy = sqlite3.connect(db)
+    legacy.execute("CREATE TABLE runs (run_id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL,"
+                   " finished_at TEXT, queries TEXT, jobs_seen INTEGER, jobs_new INTEGER, status TEXT)")
+    legacy.execute("INSERT INTO runs (started_at, status) VALUES ('old', 'failed')")
+    legacy.commit()
+    legacy.close()
+    conn = store.connect(db)
+    store.connect(db)  # idempotent
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+    assert {"details_ok", "details_failed", "details_skipped", "s3_rows", "hf_rows"} <= cols
+    assert conn.execute("SELECT details_ok FROM runs WHERE started_at = 'old'").fetchone() == (None,)
 
 
 def test_full_record_round_trip(tmp_path):

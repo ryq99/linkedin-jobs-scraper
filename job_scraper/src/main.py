@@ -144,6 +144,7 @@ def cmd_scrape(args) -> int:
     pw, context, page = browser.launch(headless=not args.headed)
     deadline = watchdog.Deadline(config.MAX_RUN_SECONDS)
     status, cards, new_ids, detail_broken = "failed", {}, [], False
+    ok = failed = 0  # detail-visit yield; stays 0 if the run dies before Phase B
     try:
         browser.start_trace(context)
         if not browser.ensure_logged_in(page):
@@ -178,8 +179,10 @@ def cmd_scrape(args) -> int:
     finally:
         # Record before teardown: per-job commits already persisted the data, so
         # a teardown that wedges anyway (wrapper kills it) loses nothing.
-        store.record_run(conn, run_dt.isoformat(), datetime.now(timezone.utc).isoformat(),
-                         ";".join(config.SCRAPE_QUERIES), len(cards), len(new_ids), status)
+        skipped = len(new_ids) - ok - failed  # never visited: over MAX_DETAIL_VISITS or out of budget
+        run_id = store.record_run(conn, run_dt.isoformat(), datetime.now(timezone.utc).isoformat(),
+                                  ";".join(config.SCRAPE_QUERIES), len(cards), len(new_ids), status,
+                                  ok, failed, skipped)
         if status == "ok":  # keep the trace only for failed runs — the cron post-mortem
             clean = bounded_cleanup("discard_trace", browser.discard_trace, context)
         else:
@@ -198,10 +201,12 @@ def cmd_scrape(args) -> int:
         # S3: export today + self-heal any date a prior failed run left un-exported.
         n = export.export_dates_to_s3(conn, store.dates_needing_export(conn, day))
         log.info("S3: exported %d rows across un-exported dates", n)
+        hf_rows = 0
         if not df.empty:  # HF: per-run split of today's new rows, retried past network flakes
             for attempt in (1, 2, 3):
                 try:
                     export.save_to_hf(df, ts)
+                    hf_rows = len(df)
                     break
                 except Exception as e:
                     log.warning("HF push attempt %d failed: %s", attempt, e)
@@ -209,6 +214,10 @@ def cmd_scrape(args) -> int:
                         log.error("HF push failed after 3 attempts — S3 export still succeeded")
                     else:
                         time.sleep(10 * attempt)
+        store.record_export(conn, run_id, n, hf_rows)
+    log.info("Yield: %d cards, %d new | details ok=%d failed=%d skipped=%d | %s",
+             len(cards), len(new_ids), ok, failed, skipped,
+             "export skipped" if args.no_export else f"S3 rows={n} HF rows={hf_rows}")
     log.info("Done: %d rows first seen on %s", len(df), day)
     code = EXIT_DETAIL_BROKEN if detail_broken else EXIT_OK
     if not clean:
